@@ -7,9 +7,8 @@ Frame layout (see ``src/utils/bluetooth/toilet/ToiletController.js``)::
 ``len`` is the total frame length minus four, and ``checksum`` is the low byte
 of the sum of every byte from ``len`` up to (excluding) the checksum itself.
 
-The mini program escapes ``0xFC``/``0xFD`` inside the payload when writing
-(``src/utils/bluetooth/bleutil.js``); inbound notifications are accepted both
-escaped and unescaped.
+Writes are raw by default. Optional escaping applies only to the frame body,
+never the fixed tail. Notifications may use either encoding.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from ..const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-MIN_FRAME_LENGTH = 7  # header(2) + len + src + dst + cmd + checksum + tail
+MIN_FRAME_LENGTH = 8  # header(2) + len + src + dst + cmd + checksum + tail
 
 
 class FrameError(ValueError):
@@ -74,9 +73,15 @@ def encode_frame(
     src: int = ADDR_APP,
     dst: int = ADDR_TOILET,
     *,
-    escaped: bool = True,
+    escaped: bool = False,
 ) -> bytes:
-    """Build a protocol frame for *cmd* with *payload*."""
+    """Build a protocol frame for *cmd* with *payload*.
+
+    The mini program writes every frame verbatim (``writeCommand`` passes the
+    raw ``ArrayBuffer`` to ``wx.writeBLECharacteristicValue``), so escaping is
+    opt-in and off by default: an escaped ``0xFC`` tail adds a byte the device
+    does not expect and gets the whole frame dropped.
+    """
     if not 0 <= cmd <= 0xFF:
         raise FrameError(f"invalid command byte: {cmd}")
     # total = 2 (header) + 4 (len/src/dst/cmd) + payload + 2 (checksum/tail)
@@ -88,8 +93,8 @@ def encode_frame(
         return frame
     # The length byte stays unescaped and keeps counting the *unescaped*
     # payload, so the receiver knows exactly how many bytes to expect;
-    # everything after it (payload, checksum) is escaped.
-    return frame[:3] + escape(frame[3:])
+    # escape the body and checksum but keep the delimiter literal.
+    return frame[:3] + escape(frame[3:-1]) + frame[-1:]
 
 
 def _decode_one(frame: bytes) -> tuple[int, bytes] | None:
@@ -110,7 +115,9 @@ def _unescape_frame(frame: bytes, tail_index: int = -1) -> bytes | None:
     the length byte is checked against it.  ``tail_index`` allows a caller to
     drop trailing bytes that were cut at the wrong ``0xFC``.
     """
-    body_bytes = frame[3:tail_index] if tail_index != -1 else frame[3:-1]
+    if not frame or frame[tail_index] != FRAME_TAIL:
+        return None
+    body_bytes = frame[3:tail_index]
     body = unescape(body_bytes)
     rebuilt = frame[:3] + body + bytes((FRAME_TAIL,))
     if rebuilt[2] != len(rebuilt) - 4:
@@ -127,10 +134,8 @@ def _decode_escaped(frame: bytes) -> tuple[int, bytes] | None:
 def _walk_frames(data: bytes) -> list[bytes]:
     """Cut *data* into frame candidates.
 
-    The length byte counts the *unescaped* payload, which is still accurate
-    when reading the stream: escape sequences (``0xFD 0x01``/``0xFD 0x02``)
-    only appear inside the escaped part, so they can be skipped while
-    counting.  The raw frame ends at the first unescaped ``0xFC``.
+    The length byte counts unescaped bytes. Try the raw length first, then
+    account for any escaped bytes if the raw candidate is invalid.
     """
     frames: list[bytes] = []
     index = 0
@@ -143,6 +148,13 @@ def _walk_frames(data: bytes) -> list[bytes]:
             break
         # Total length in bytes; byte 0/1 = header, byte 2 = length.
         expected = data[index + 2] + 4
+        # A raw FD 01 / FD 02 is data, not necessarily an escape. Prefer a
+        # complete, valid raw frame before counting escape sequences.
+        raw = data[index : index + expected]
+        if len(raw) == expected and _decode_one(raw) is not None:
+            frames.append(raw)
+            index += expected
+            continue
         cursor = index + 3
         # Bytes following the length byte: src, dst, cmd, payload, checksum.
         # The trailing 0xFC is part of the frame but needs no counting.
@@ -188,4 +200,4 @@ def build_query(cmd: int, dst: int = ADDR_TOILET) -> bytes:
     Layout: ``F3 F4 08 92 dst cmd 00 00 00 00 chk FC`` — four zero payload
     bytes, so the total length is always 12.
     """
-    return encode_frame(cmd, bytes(3), dst=dst)
+    return encode_frame(cmd, bytes(4), dst=dst)

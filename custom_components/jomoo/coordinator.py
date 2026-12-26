@@ -20,6 +20,11 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .ble_client import JomooBleClient, JomooConnectionError
 from .const import (
+    CMD_DEODORIZATION,
+    CMD_PARAM_FULL,
+    CMD_QUERY_PARAMS,
+    CMD_QUERY_STATE,
+    CMD_STOP,
     CONF_CONNECT_TIMEOUT,
     CONF_IDLE_DISCONNECT,
     DEFAULT_CONNECT_TIMEOUT,
@@ -30,8 +35,14 @@ from .const import (
 from .model import DeviceProfile, ToiletState
 from .protocol import get_handler, protocol_id
 from .protocol.fc_frame import decode_fc_frames
-from .protocol.frame import decode_frames, encode_frame
-from .protocol.toilet import build_full_param_frame, clean_mode_name
+from .protocol.frame import decode_frames
+from .protocol.toilet import (
+    build_action,
+    build_full_param_frame,
+    build_param_frame,
+    build_sub_action,
+    clean_mode_name,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +74,24 @@ _PARAM_SETTERS: dict[str, str] = {
     "uv_disinfect": "set_uv_water_disinfect",
     "season_temp": "set_auto_temp",
     "atmosphere_light": "set_atmosphere_light",
+}
+
+# --- 0xF3F4 (bleProtocol 0) write routing ----------------------------------
+# The mini program sends every setting as the same 19 byte frame (full
+# parameter block) and lets the command byte select which setting is written.
+_XIAOMU_WOMAN_KEYS: frozenset[str] = frozenset({"woman_nozzle_position", "woman_water_pressure"})
+_XIAOMU_CMD_KEYS: dict[str, int] = {
+    "auto_deodorization": CMD_DEODORIZATION,  # setAutoDeodorization -> (18)
+    "season_temp": 0x02,  # setAutoTemp -> (2)
+}
+# state key -> (sub command, value when on, value when off)
+_XIAOMU_SUB_KEYS: dict[str, tuple[int, int, int]] = {
+    "auto_bubble": (0x20, 0x02, 0x04),  # _setAutoBubbleAction
+    "uv_disinfect": (0x21, 0x40, 0x20),  # setAutoUvWaterDisinfect
+    "atmosphere_light": (0x33, 0x20, 0x10),  # setAtmosphereLight
+    "auto_close_cover_with_flush": (0x25, 0x01, 0x02),  # setAutoCloseCoverWithFlush
+    "auto_small_flush": (0x25, 0x04, 0x08),  # setAutoSmallFlush
+    "foot_sensor": (0x24, 0x01, 0x02),  # setAutoFootSensor
 }
 
 
@@ -105,7 +134,10 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
         self.last_activity: float | None = None
         self._pending: asyncio.Task | None = None
         self._last_seen_event: asyncio.Event = asyncio.Event()
+        self._params_ready = asyncio.Event()
+        self._param_reports: set[int] = set()
         self._idle_handle: asyncio.TimerHandle | None = None
+        self._releasing = False
         self._link_listeners: list[CALLBACK_TYPE] = []
         self.client = JomooBleClient(
             hass,
@@ -161,8 +193,12 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
     async def async_disconnect(self) -> None:
         """Drop the link immediately, freeing it for the phone app."""
         self._async_cancel_idle()
-        await self.client.async_disconnect()
-        self._async_mark_disconnected()
+        self._releasing = True
+        try:
+            await self.client.async_disconnect()
+        finally:
+            self._releasing = False
+        self._async_mark_disconnected(expected=True)
 
     async def async_refresh_state(self) -> bool:
         """Send the query frames and wait up to 2 s for a device report."""
@@ -209,12 +245,20 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
         self._async_schedule_refresh(0.0, initial=True)
 
     @callback
-    def _async_mark_disconnected(self) -> None:
+    def _async_mark_disconnected(self, *, expected: bool = False) -> None:
         was_available = self.available
+        self._param_reports.clear()
+        self._params_ready.clear()
         self.available = False
         self.last_activity = None
         if was_available:
-            self.async_set_update_error(UpdateFailed("device disconnected"))
+            if expected:
+                # A deliberate release (idle timer or "disconnect" button) is
+                # not an error: read-only entities still go unavailable, but
+                # no update failure is logged.
+                self.async_update_listeners()
+            else:
+                self.async_set_update_error(UpdateFailed("device disconnected"))
         self._async_notify_link()
 
     @callback
@@ -264,6 +308,18 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
         changed = False
         for cmd, payload in self.decode(data):
             kind = self.protocol.apply(self.data, cmd, payload)
+            # E2 supplies gesture/night light; FA supplies wind and wide wash.
+            if (
+                self.protocol_id == PROTOCOL_XIAOMU
+                and self.profile.type_code == "237899"
+                and (
+                    (cmd == CMD_QUERY_STATE and len(payload) >= 4)
+                    or (cmd == CMD_QUERY_PARAMS and len(payload) >= 8)
+                )
+            ):
+                self._param_reports.add(cmd)
+                if self._param_reports == {CMD_QUERY_STATE, CMD_QUERY_PARAMS}:
+                    self._params_ready.set()
             if kind is not None:
                 changed = True
                 _LOGGER.debug("Handled %s: %s", kind, payload.hex(" "))
@@ -276,7 +332,7 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
     @callback
     def _async_handle_disconnect(self) -> None:
         self._async_cancel_idle()
-        self._async_mark_disconnected()
+        self._async_mark_disconnected(expected=self._releasing)
 
     # --- outbound -------------------------------------------------------
     async def async_send_raw(self, frame: bytes) -> None:
@@ -292,13 +348,20 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
     def action_frame(self, action: str) -> bytes:
         """Build the frame for a named action in the device's protocol."""
         handler = self.protocol
+        # 0xF3F4 action frames (``_startToiletFunction``) repeat the whole
+        # parameter block, so the current state is part of the frame.
+        state_args: tuple[Any, ...] = (self.data,) if self.protocol_id == PROTOCOL_XIAOMU else ()
+        # The 0xF3F4 start_flush takes ``(large, state)`` while the 0xFC
+        # handlers only take ``(large,)``: pass the state by keyword so the
+        # positional tuple can never collide with ``large``.
+        flush_kwargs: dict[str, Any] = {"state": state_args[0]} if state_args else {}
         builders = {
             "cover": getattr(handler, "start_cover", None),
             "ring": getattr(handler, "start_ring", None),
             "cover_close": getattr(handler, "close_cover", None),
             "ring_close": getattr(handler, "close_ring", None),
-            "flush_large": lambda: handler.start_flush(large=True),
-            "flush_small": lambda: handler.start_flush(large=False),
+            "flush_large": lambda: handler.start_flush(large=True, **flush_kwargs),
+            "flush_small": lambda: handler.start_flush(large=False, **flush_kwargs),
             "hip_wash": getattr(handler, "start_hip_wash", None),
             "woman_wash": getattr(handler, "start_woman_wash", None),
             "dry": getattr(handler, "start_dry", None),
@@ -311,14 +374,50 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
         builder = builders.get(action)
         if builder is None:
             raise ValueError(f"action {action!r} not supported by {self.protocol_id}")
-        return builder()
+        if action in ("flush_large", "flush_small", "bubble"):
+            # bubble_frame() and the flush lambdas take no state argument.
+            return builder()
+        return builder(*state_args)
+
+    async def _async_require_params(self) -> None:
+        """Do not use an unrelated notification as a settings snapshot."""
+        if self.profile.type_code != "237899":
+            if self.data.last_seen is None:
+                await self.async_refresh_state()
+            return
+        if not self.client.connected:
+            self._param_reports.clear()
+            self._params_ready.clear()
+        if self._params_ready.is_set():
+            return
+        if not await self.async_connect():
+            raise JomooConnectionError("Cannot read toilet settings")
+        # A connection schedules an initial query. Retry if that task has ended.
+        if self._pending is None or self._pending.done():
+            for frame in self.protocol.poll_frames():
+                await self.async_send_raw(frame)
+        try:
+            await asyncio.wait_for(self._params_ready.wait(), REFRESH_TIMEOUT)
+        except TimeoutError as err:
+            raise JomooConnectionError("Incomplete E2/FA settings; write cancelled") from err
+        if not self._params_ready.is_set() or not self.client.connected:
+            raise JomooConnectionError("Disconnected while reading settings")
 
     async def async_send_action(self, cmd: int | str) -> None:
         """Send a clean/dry/flush action command."""
+        # Never delay a stop command for a settings read. Bubble is a sub-action.
+        if self.protocol_id == PROTOCOL_XIAOMU and cmd not in (
+            "bubble",
+            "stop",
+            "self_clean_stop",
+            "ring_close",
+            CMD_STOP,
+        ):
+            await self._async_require_params()
         if isinstance(cmd, str):
             frame = self.action_frame(cmd)
         elif self.protocol_id == PROTOCOL_XIAOMU:
-            frame = encode_frame(cmd)
+            frame = build_action(cmd, state=self.data)
         else:
             frame = self.protocol.build(cmd)  # type: ignore[attr-defined]
         await self.async_send_raw(frame)
@@ -350,9 +449,13 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
 
     async def async_send_param_update(self, **values: Any) -> None:
         """Apply *values*, send the matching write, then refresh."""
+        if self.protocol_id == PROTOCOL_XIAOMU and any(
+            key not in _XIAOMU_SUB_KEYS for key in values
+        ):
+            await self._async_require_params()
         self.async_apply_local(**values)
         if self.protocol_id == PROTOCOL_XIAOMU:
-            frames = [build_full_param_frame(self.data)]
+            frames = self._xiaomu_param_frames(values)
         else:
             frames = self._param_frames(values)
         if not frames:
@@ -366,6 +469,27 @@ class JomooCoordinator(DataUpdateCoordinator[ToiletState]):
             _LOGGER.debug("Parameter update %s -> %s", values, frame.hex(" "))
             await self.async_send_raw(frame)
         self._async_schedule_refresh()
+
+    def _xiaomu_param_frames(self, values: dict[str, Any]) -> list[bytes]:
+        """Build the 0xF3F4 write frames for *values* (see module tables)."""
+        frames: list[bytes] = []
+        full_sent = False
+        woman_sent = False
+        for key, raw in values.items():
+            value = int(raw or 0)
+            if key in _XIAOMU_SUB_KEYS:
+                sub, on, off = _XIAOMU_SUB_KEYS[key]
+                frames.append(build_sub_action(sub, on if value else off))
+            elif key in _XIAOMU_CMD_KEYS:
+                frames.append(build_full_param_frame(self.data, cmd=_XIAOMU_CMD_KEYS[key]))
+            elif key in _XIAOMU_WOMAN_KEYS:
+                if not woman_sent:
+                    frames.append(build_param_frame(self.data, woman=True, cmd=CMD_PARAM_FULL))
+                    woman_sent = True
+            elif not full_sent:
+                frames.append(build_full_param_frame(self.data, cmd=CMD_PARAM_FULL))
+                full_sent = True
+        return frames
 
     def _param_frames(self, values: dict[str, Any]) -> list[bytes]:
         """Build the per-field write frames of the 0xFC protocol families."""

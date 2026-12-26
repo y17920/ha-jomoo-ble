@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -68,6 +69,10 @@ def _type_code(info: BluetoothServiceInfoBleak) -> str | None:
     2 byte company id, so the value is looked up by its byte length and the
     code is taken from a service data payload as a fallback.
     """
+    name = info.name or info.advertisement.local_name or ""
+    match = re.search(r"SMART[_-](\d{6})", name)
+    if match and match.group(1) in PROFILES:
+        return match.group(1)
     advertisement = info.advertisement
     for payload in advertisement.service_data.values():
         if len(payload) >= 3:
