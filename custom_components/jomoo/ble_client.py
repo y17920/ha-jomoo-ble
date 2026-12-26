@@ -87,10 +87,15 @@ class JomooBleClient:
         async with self._connect_lock:
             if self.connected:
                 return
-            device = async_ble_device_from_address(self.hass, self.address, connectable=True)
+            device = async_ble_device_from_address(
+                self.hass, self.address.upper(), connectable=True
+            )
+            if device is None:
+                device = async_ble_device_from_address(self.hass, self.address, connectable=True)
             if device is None:
                 raise JomooConnectionError(f"{self.address} is not in range")
-            await close_stale_connections_by_address(self.address)
+            await self._async_prefer_le_bearer(device)
+            await close_stale_connections_by_address(self.address.upper())
             _LOGGER.debug("Connecting to %s", self.address)
             try:
                 client = await establish_connection(
@@ -111,13 +116,65 @@ class JomooBleClient:
                 raise JomooConnectionError(f"notify failed: {err}") from err
             _LOGGER.debug("Connected to %s", self.address)
 
+    async def _async_prefer_le_bearer(self, device: object) -> None:
+        """Make BlueZ connect over LE instead of paging over BR/EDR first.
+
+        Some BLE-only peripherals advertise Flags 0x02, which makes BlueZ
+        believe BR/EDR is supported.  With the default PreferredBearer of
+        ``last-used`` BlueZ then tries classic Bluetooth first, the page
+        times out after ~5 s, the temporary device object is removed and
+        the pending Connect call never receives a reply.  Requesting the LE
+        bearer explicitly makes the connection succeed right away.
+        """
+        details = getattr(device, "details", None)
+        if not isinstance(details, dict):
+            return
+        path = details.get("path")
+        if not isinstance(path, str):
+            adapter = (details.get("props") or {}).get("Adapter")
+            if isinstance(adapter, str):
+                path = f"{adapter}/dev_{self.address.upper().replace(':', '_')}"
+        if not isinstance(path, str) or not path.startswith("/org/bluez/"):
+            return
+        try:
+            from dbus_fast import BusType, Message, MessageType, Variant
+            from dbus_fast.aio import MessageBus
+        except ImportError:
+            return
+        try:
+            bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        except Exception:
+            _LOGGER.debug("Could not reach the D-Bus system bus for %s", self.address)
+            return
+        try:
+            reply = await bus.call(
+                Message(
+                    destination="org.bluez",
+                    path=path,
+                    interface="org.freedesktop.DBus.Properties",
+                    member="Set",
+                    signature="ssv",
+                    body=["org.bluez.Device1", "PreferredBearer", Variant("s", "le")],
+                )
+            )
+            if reply.message_type is not MessageType.METHOD_RETURN:
+                _LOGGER.debug(
+                    "Could not set PreferredBearer=le on %s: %s",
+                    self.address,
+                    reply.error_name,
+                )
+        except Exception as err:
+            _LOGGER.debug("Could not set PreferredBearer=le on %s: %s", self.address, err)
+        finally:
+            bus.disconnect()
+
     async def async_disconnect(self) -> None:
         """Tear the link down without triggering a reconnect."""
         self._wanted = False
-        self._closing = True
         client, self._client = self._client, None
         if client is None:
             return
+        self._closing = True
         try:
             if client.is_connected:
                 await client.stop_notify(CHARACTERISTIC_UUID)
@@ -145,7 +202,7 @@ class JomooBleClient:
         self._unregister_callback = async_register_callback(
             self.hass,
             _on_advertisement,
-            BluetoothCallbackMatcher(address=self.address, connectable=True),
+            BluetoothCallbackMatcher(address=self.address.upper(), connectable=True),
             BluetoothScanningMode.PASSIVE,
         )
 

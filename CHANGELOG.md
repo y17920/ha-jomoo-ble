@@ -11,6 +11,11 @@ enforces it and the release workflow refuses to publish a mismatching tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 `0xF3F4` 状态查询帧、动作参数及写入路由，补充 `0xFA` 状态解析（ZD6350，#1）。
+- 修正蓝牙广播型码识别、地址匹配、主动断开误报和部分选择器的档位偏移。
+
 ## [0.1.1] - 2026-11-04
 
 ### Fixed

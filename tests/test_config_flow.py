@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.jomoo.config_flow import _type_code
 from custom_components.jomoo.const import DOMAIN
 
 ADDRESS = "aa:bb:cc:dd:ee:01"
@@ -44,6 +45,11 @@ def _service_info(address: str = ADDRESS, name: str = DEVICE_NAME):
         connectable=True,
         tx_power=None,
     )
+
+
+@pytest.mark.parametrize("name", ["JOMOO_SMART_237899", "JMMO-SMART-237899"])
+def test_known_smart_name_takes_priority(name):
+    assert _type_code(_service_info(name=name)) == "237899"
 
 
 @pytest.fixture(autouse=True)

@@ -21,8 +21,9 @@ from .model import DeviceProfile
 
 TEMP_OPTIONS = ["常温", "最低", "偏低", "标准", "偏高", "最高"]
 AIR_OPTIONS = ["常温", "低", "标准", "高"]
-POSITION_OPTIONS = ["最后", "偏后", "中间", "偏前", "最前"]
-PRESSURE_OPTIONS = ["1档", "2档", "3档", "4档", "5档"]
+POSITION_OPTIONS = ["最后", "偏后", "标准", "偏前", "最前"]
+# Water pressure levels are 1 based too (WaterPressValues in toilet_enum.js).
+PRESSURE_OPTIONS = ["最弱", "偏弱", "标准", "偏强", "最强"]
 WIND_SPEED_OPTIONS = ["1档", "2档", "3档", "4档", "5档"]
 SENSITIVE_OPTIONS = ["关闭", "开启"]
 # 0xEA reports the flip distance in a nibble, so at most 15 steps are valid.
@@ -210,7 +211,12 @@ class JomooSelect(JomooEntity, SelectEntity):
 
 def _offset(description: JomooSelectDescription) -> int:
     """Nozzle position, pressure and sense distance levels are 1 based."""
-    if description.action is not None:
+    if description.state_key in (
+        "hipwash_nozzle_position",
+        "woman_nozzle_position",
+        "hipwash_water_pressure",
+        "woman_water_pressure",
+        "flip_sense_distance",
+    ):
         return 1
-    key = description.state_key
-    return 1 if key in ("hipwash_nozzle_position", "woman_nozzle_position") else 0
+    return 0

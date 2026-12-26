@@ -95,12 +95,8 @@ def _get(state: ToiletState, key: str, default: int = 0) -> int:
     return default if value is None else int(value)
 
 
-def build_full_param_frame(state: ToiletState) -> bytes:
-    """Build the 19 byte ``cmd 0x19`` frame that carries the whole config.
-
-    See ``_startToiletFunction`` / ``createStartCustomWashCmd`` in the mini
-    program; the frame always carries the full parameter block.
-    """
+def _full_param_payload(state: ToiletState) -> bytes:
+    """Return the 11 parameter bytes carried by action / 0x19 frames."""
     byte6 = (
         (_get(state, "water_temp_level") << 4)
         | (_get(state, "auto_cover") << 3)
@@ -128,7 +124,7 @@ def build_full_param_frame(state: ToiletState) -> bytes:
     byte14 = 0
     byte15 = 0
     byte16 = 0  # cleanModeId | userId<<4
-    payload = bytes(
+    return bytes(
         (
             byte6,
             byte7,
@@ -143,10 +139,24 @@ def build_full_param_frame(state: ToiletState) -> bytes:
             byte16,
         )
     )
-    return encode_frame(CMD_PARAM_FULL, payload)
 
 
-def build_param_frame(state: ToiletState, *, woman: bool = False, air_mode: bool = False) -> bytes:
+def build_full_param_frame(state: ToiletState, cmd: int = CMD_PARAM_FULL) -> bytes:
+    """Build the 19 byte ``cmd 0x19`` frame that carries the whole config.
+
+    See ``_startToiletFunction`` / ``createStartCustomWashCmd`` in the mini
+    program; the frame always carries the full parameter block.
+    """
+    return encode_frame(cmd, _full_param_payload(state))
+
+
+def build_param_frame(
+    state: ToiletState,
+    *,
+    woman: bool = False,
+    air_mode: bool = False,
+    cmd: int = CMD_PARAM_FULL,
+) -> bytes:
     """Build a frame for the same 0x19 command.
 
     ``woman`` selects the woman nozzle position / water pressure nibbles and
@@ -186,7 +196,7 @@ def build_param_frame(state: ToiletState, *, woman: bool = False, air_mode: bool
             0,
         )
     )
-    return encode_frame(CMD_PARAM_FULL, payload)
+    return encode_frame(cmd, payload)
 
 
 def build_fast_param_frame(state: ToiletState, *, woman: bool = False) -> bytes:
@@ -201,10 +211,18 @@ def build_fast_param_frame(state: ToiletState, *, woman: bool = False) -> bytes:
     return encode_frame(CMD_PARAM_FAST, payload)
 
 
-def build_action(cmd: int, *, woman: bool = False) -> bytes:
-    """Build a clean/dry action frame (same 0x19 layout, action in byte 5)."""
-    payload = bytes(11)
-    return encode_frame(cmd, payload)
+def build_action(cmd: int, *, state: ToiletState | None = None, woman: bool = False) -> bytes:
+    """Build a clean/dry/cover action frame (same layout as ``cmd 0x19``).
+
+    ``_startToiletFunction`` in the mini program always fills the current
+    settings into bytes 6..16 and only swaps the command byte; sending zeros
+    instead would reset every parameter on the toilet.
+    """
+    if state is None:
+        return encode_frame(cmd, bytes(11))
+    if woman:
+        return build_param_frame(state, woman=True, cmd=cmd)
+    return encode_frame(cmd, _full_param_payload(state))
 
 
 def build_sub_action(sub: int, value: int = 1) -> bytes:
@@ -218,21 +236,18 @@ def build_bubble_frame() -> bytes:
 
 
 def build_queries() -> list[bytes]:
-    """Return the queries sent right after connecting."""
-    return [
-        build_query(CMD_QUERY_STATE, dst=ADDR_BROADCAST),
-        build_query(CMD_QUERY_SEAT),
-        build_query(CMD_QUERY_PARAMS),
-        build_query(CMD_QUERY_FILTER),
-    ]
+    """Return the queries sent right after connecting.
+
+    The mini program's ``onDeviceReady`` only calls ``quaryDeviceState()``
+    (``0xE2`` broadcast, 12 bytes); the toilet answers with the E2 / E9 / FA /
+    E7 / EA reports that fill the whole state model.
+    """
+    return [build_query(CMD_QUERY_STATE, dst=ADDR_BROADCAST)]
 
 
 def build_poll_queries() -> list[bytes]:
     """Return the lighter queries used for the periodic poll."""
-    return [
-        build_query(CMD_QUERY_STATE, dst=ADDR_BROADCAST),
-        build_query(CMD_QUERY_SEAT),
-    ]
+    return [build_query(CMD_QUERY_STATE, dst=ADDR_BROADCAST)]
 
 
 def _parse_e2(payload: bytes) -> dict[str, Any]:
@@ -400,8 +415,16 @@ def _parse_fa(payload: bytes) -> dict[str, Any]:
         "filter_insufficient": (b12 >> 1) & 0x01,
         "auto_bubble": (b12 >> 3) & 0x01,
     }
-    if len(payload) >= 6:
-        values["self_clean"] = payload[5] & 0x01
+    if len(payload) >= 8:
+        # e[13]: bit5 foot sensor, bit4 auto small flush, bits 0-2 wide wash.
+        b13 = payload[7]
+        values.update(
+            {
+                "foot_sensor": (b13 >> 5) & 0x01,
+                "auto_small_flush": (b13 >> 4) & 0x01,
+                "wide_wash_level": max(b13 & 0x07, 1),
+            }
+        )
     return values
 
 
@@ -482,10 +505,17 @@ class ToiletProtocol:
         self.profile = profile
 
     def poll_frames(self) -> list[bytes]:
-        return build_poll_queries()
+        frames = build_poll_queries()
+        if self.profile.type_code != "237899":
+            frames.append(build_query(CMD_QUERY_SEAT))
+        return frames
 
     def initial_frames(self) -> list[bytes]:
-        return build_queries()
+        # The coordinator also sends poll_frames on connect. ZD6350 reports
+        # all parameters in response to E2; keep extra queries on other models.
+        if self.profile.type_code == "237899":
+            return []
+        return [build_query(CMD_QUERY_PARAMS), build_query(CMD_QUERY_FILTER)]
 
     def apply(self, state: ToiletState, cmd: int, payload: bytes) -> str | None:
         return apply_notification(state, cmd, payload, self.profile)
@@ -495,45 +525,46 @@ class ToiletProtocol:
         """Build a bare 0xF3F4 frame for *cmd*."""
         return encode_frame(cmd, payload)
 
-    def start_flush(self, large: bool = True) -> bytes:
-        return build_action(CMD_FLUSH_LARGE if large else CMD_FLUSH_SMALL)
+    def start_flush(self, large: bool = True, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_FLUSH_LARGE if large else CMD_FLUSH_SMALL, state=state)
 
-    def start_self_clean(self) -> bytes:
+    def start_self_clean(self, state: ToiletState | None = None) -> bytes:
         """The 0xF3F4 firmware has no standalone self clean command."""
-        return build_action(CMD_FLUSH_LARGE)
+        return build_action(CMD_FLUSH_LARGE, state=state)
 
-    def stop_self_clean(self) -> bytes:
-        return build_action(CMD_STOP)
+    def stop_self_clean(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_STOP, state=state)
 
-    def close_cover(self) -> bytes:
-        return build_action(CMD_COVER_CLOSE)
+    def close_cover(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_COVER_CLOSE, state=state)
 
-    def close_ring(self) -> bytes:
-        return build_action(CMD_STOP)
+    def close_ring(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_STOP, state=state)
 
-    def start_hip_wash(self) -> bytes:
-        return build_action(CMD_HIP_WASH)
+    def start_hip_wash(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_HIP_WASH, state=state)
 
-    def start_woman_wash(self) -> bytes:
-        return build_action(CMD_WOMAN_WASH)
+    def start_woman_wash(self, state: ToiletState | None = None) -> bytes:
+        # _startToiletFunction(11) sets woman=True: woman nozzle/water pressure.
+        return build_action(CMD_WOMAN_WASH, state=state, woman=True)
 
-    def start_dry(self) -> bytes:
-        return build_action(CMD_DRY)
+    def start_dry(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_DRY, state=state)
 
-    def stop_clean(self) -> bytes:
-        return build_action(CMD_STOP)
+    def stop_clean(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_STOP, state=state)
 
-    def start_cover(self) -> bytes:
-        return build_action(CMD_COVER_OPEN)
+    def start_cover(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_COVER_OPEN, state=state)
 
-    def start_ring(self) -> bytes:
-        return build_action(CMD_RING_OPEN)
+    def start_ring(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_RING_OPEN, state=state)
 
     def bubble_frame(self) -> bytes:
         return build_bubble_frame()
 
-    def deodorize(self) -> bytes:
-        return build_action(CMD_DEODORIZATION)
+    def deodorize(self, state: ToiletState | None = None) -> bytes:
+        return build_action(CMD_DEODORIZATION, state=state)
 
     def sub_action_frame(self, sub: int, value: int = 1) -> bytes:
         return build_sub_action(sub, value)

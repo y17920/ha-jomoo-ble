@@ -12,6 +12,7 @@ from custom_components.jomoo.const import FILTER_LIFETIME_MINUTES
 from custom_components.jomoo.model import DeviceProfile, ToiletState
 from custom_components.jomoo.protocol.frame import decode_frame
 from custom_components.jomoo.protocol.toilet import (
+    ToiletProtocol,
     apply_notification,
     build_bubble_frame,
     build_full_param_frame,
@@ -19,6 +20,33 @@ from custom_components.jomoo.protocol.toilet import (
     clean_mode_name,
     parse_notification,
 )
+
+
+def test_zd6350_query_and_actions():
+    protocol = ToiletProtocol(DeviceProfile.from_type_code("237899"))
+    query = bytes.fromhex("F3 F4 08 92 00 E2 00 00 00 00 7C FC")
+    assert protocol.initial_frames() + protocol.poll_frames() == [query]
+    state = ToiletState()
+    protocol.apply(state, 0xE2, bytes.fromhex("3E 53 B2 24"))
+    protocol.apply(state, 0xFA, bytes.fromhex("3E 53 B2 24 A1 00 00 31"))
+    assert protocol.start_flush(large=True, state=state) == bytes.fromhex(
+        "F3 F4 0F 92 21 0E 3E 53 B2 10 00 20 00 00 00 00 00 43 FC"
+    )
+    assert protocol.start_flush(large=False, state=state) == bytes.fromhex(
+        "F3 F4 0F 92 21 0F 3E 53 B2 10 00 20 00 00 00 00 00 44 FC"
+    )
+    assert protocol.start_woman_wash(state)[5:9] == bytes.fromhex("0B 3E 43 A2")
+
+
+def test_fa_optional_eighth_byte():
+    short = parse_notification(0xFA, bytes(7))
+    assert "foot_sensor" not in short
+    assert "wide_wash_level" not in short
+    assert "auto_small_flush" not in short
+    full = parse_notification(0xFA, bytes(7) + b"\x33")
+    assert full["foot_sensor"] == full["auto_small_flush"] == 1
+    assert full["wide_wash_level"] == 3
+    assert parse_notification(0xFA, bytes(8))["wide_wash_level"] == 1
 
 
 def test_e2_parses_temperature_and_switches():

@@ -47,7 +47,8 @@ def test_roundtrip_unescaped():
 def test_roundtrip_escaped():
     # payload containing 0xFC and 0xFD exercises the escape path
     payload = bytes((0xFC, 0xFD, 0x00, 0xFC))
-    frame = encode_frame(0x1F, payload)
+    frame = encode_frame(0x1F, payload, escaped=True)
+    assert frame[-1] == 0xFC
     assert b"\xfd\x01" in frame
     assert decode_frame(frame) == (0x1F, payload)
 
@@ -74,8 +75,16 @@ def test_merged_notifications():
 
 def test_build_query_is_twelve_bytes():
     frame = build_query(0xE2, dst=0)
-    assert len(frame) == 12
-    assert decode_frame(frame)[0] == 0xE2
+    # An escaped tail and a missing zero also produced 12 bytes.
+    assert frame == bytes.fromhex("F3 F4 08 92 00 E2 00 00 00 00 7C FC")
+    assert decode_frame(frame) == (0xE2, bytes(4))
+
+
+def test_raw_escape_sequence_does_not_consume_next_frame():
+    payload = bytes.fromhex("FC FD 01 FD 02")
+    raw = encode_frame(0xFA, payload)
+    assert raw[6:-2] == payload
+    assert decode_frames(raw + build_query(0xE2, dst=0)) == [(0xFA, payload), (0xE2, bytes(4))]
 
 
 def test_invalid_command_rejected():
